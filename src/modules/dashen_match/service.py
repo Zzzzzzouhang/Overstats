@@ -271,8 +271,13 @@ class DashenMatchModule:
         risk_status = await self._fetch_player_risk_status(query.customer_token) if for_render else None
         footer_lines: List[str] = []
         if for_render and query.filters:
-            labels = [f"{label}：{query.filters[key]}" for key, label in (("map", "地图"), ("hero", "英雄"), ("search", "筛选"), ("mode", "模式")) if query.filters.get(key)]
-            footer_lines = [" / ".join(labels), "检索最近两个赛季，最多显示 20 场"]
+            filter_labels = {
+                "mode": "比赛模式", "map_mode": "地图玩法", "map": "地图",
+                "role": "职责", "hero": "英雄", "search": "筛选", "sort": "排序",
+            }
+            labels = [f"{label}：{query.filters[key]}" for key, label in filter_labels.items() if query.filters.get(key)]
+            season_scope = "最近两个赛季" if query.include_previous_season else "当前赛季"
+            footer_lines = [" / ".join(labels), f"检索{season_scope}，最多显示 20 场"]
         self._store_reply_context(query, resolved_bnet, matches)
         return DashenMatchListOutput(
             matches=matches,

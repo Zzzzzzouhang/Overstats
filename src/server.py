@@ -44,6 +44,7 @@ try:
     )
     from overstats.src.modules.query_tool import start_query_tool_asset_warmup, load_query_tool
     from overstats.src.modules.dashen_match import DashenMatchQuery, dashen_match_module
+    from overstats.src.modules.dashen_match.requests import MATCH_FILTER_KEYS
     from overstats.src.modules.dashen_sameplay import DashenSameplayQuery, dashen_sameplay_module
     from overstats.src.modules.dashen_rank_history import DashenRankHistoryQuery, dashen_rank_history_module
     from overstats.src.modules.dashen_team_overview import team_overview_module
@@ -125,6 +126,7 @@ except ModuleNotFoundError:
     )
     from src.modules.query_tool import start_query_tool_asset_warmup, load_query_tool
     from src.modules.dashen_match import DashenMatchQuery, dashen_match_module
+    from src.modules.dashen_match.requests import MATCH_FILTER_KEYS
     from src.modules.dashen_sameplay import DashenSameplayQuery, dashen_sameplay_module
     from src.modules.dashen_rank_history import DashenRankHistoryQuery, dashen_rank_history_module
     from src.modules.dashen_team_overview import team_overview_module
@@ -188,6 +190,10 @@ def _coerce_bool(value: object, default: bool) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "on"}
     return bool(value)
+
+
+def _dashen_match_filters(payload: Dict[str, object]) -> Dict[str, str]:
+    return {key: value for key in MATCH_FILTER_KEYS if (value := str(payload.get(key) or "").strip())}
 
 
 def _coerce_profile_render_mode(payload: Dict[str, object]) -> str:
@@ -718,6 +724,14 @@ class OverstatsCoreService:
     async def handle_dashen_hero_compare_image(self, payload):
         return await self.handle_dashen_hero_compare(payload,render=True)
 
+    async def handle_dashen_map_treemap(self, payload, *, render=False):
+        from .modules.dashen_map_treemap.service import query_map_treemap
+
+        return await self.dashen_request_queue.run(
+            "map_treemap_image" if render else "map_treemap",
+            lambda: query_map_treemap(payload, render=render),
+        )
+
     async def handle_dashen_hero_treemap(self, payload: Dict[str, object]) -> Dict[str, object]:
         return await self.dashen_request_queue.run(
             "hero_treemap",
@@ -931,6 +945,7 @@ class OverstatsCoreService:
             "/api/v2/career-compare/image": lambda: self.handle_career_compare(
                 {**selection.payload, "xcxtoken": payload.get("xcxtoken") or payload.get("xcxToken") or ""}, render=True),
             "/api/v2/dashen-hero-treemap/image": lambda: self.handle_dashen_hero_treemap_image(selection.payload),
+            "/api/v2/dashen-map-treemap/image": lambda: self.handle_dashen_map_treemap(selection.payload, render=True),
             "/api/v2/ow-hero-perk/image": lambda: self.handle_ow_hero_perk_image(selection.payload),
             "/api/v2/ow_hero_wiki/image": lambda: self.handle_ow_hero_wiki_image(selection.payload),
             "/api/v2/ow-hero-pick-rate/image": lambda: self.handle_ow_hero_pick_rate_image(selection.payload),
@@ -1233,7 +1248,7 @@ class OverstatsCoreService:
         # JSON 端点只取数据（render 仅控制是否附带抓取 risk_status，不出图）
         result = await dashen_match_module.fetch_match_list(
             DashenMatchQuery(
-                filters={key: str(payload.get(key) or "").strip() for key in ("map", "hero", "search", "mode") if str(payload.get(key) or "").strip()},
+                filters=_dashen_match_filters(payload),
                 customer_token=customer_token,
                 bnet_id=bnet_id,
                 target_count=target_count,
@@ -1268,7 +1283,7 @@ class OverstatsCoreService:
             )
 
         query = DashenMatchQuery(
-            filters={key: str(payload.get(key) or "").strip() for key in ("map", "hero", "search", "mode") if str(payload.get(key) or "").strip()},
+            filters=_dashen_match_filters(payload),
             customer_token=customer_token,
             bnet_id=bnet_id,
             target_count=int(payload.get("target_count") or payload.get("limit") or 20),
@@ -1309,7 +1324,7 @@ class OverstatsCoreService:
         include_fight = _coerce_bool(payload.get("include_fight"), True)
         include_previous_season = _coerce_bool(payload.get("include_previous_season"), True)
         query = DashenMatchQuery(
-            filters={key: str(payload.get(key) or "").strip() for key in ("map", "hero", "search", "mode") if str(payload.get(key) or "").strip()},
+            filters=_dashen_match_filters(payload),
             customer_token=customer_token,
             bnet_id=bnet_id,
             target_count=target_count,
@@ -1588,7 +1603,7 @@ class OverstatsCoreService:
             include_previous_season = _coerce_bool(payload.get("include_previous_season"), True)
             result = await dashen_match_module.query_match_detail_by_index(
                 DashenMatchQuery(
-                    filters={key: str(payload.get(key) or "").strip() for key in ("map", "hero", "search", "mode") if str(payload.get(key) or "").strip()},
+                    filters=_dashen_match_filters(payload),
                     customer_token=customer_token,
                     bnet_id=bnet_id,
                     target_count=target_count,
@@ -1655,7 +1670,7 @@ class OverstatsCoreService:
                     hint='Example: {"bnet_id":"Player#12345","index":0}',
                 )
             query = DashenMatchQuery(
-                filters={key: str(payload.get(key) or "").strip() for key in ("map", "hero", "search", "mode") if str(payload.get(key) or "").strip()},
+                filters=_dashen_match_filters(payload),
                 customer_token=customer_token,
                 bnet_id=bnet_id,
                 target_count=int(payload.get("target_count") or payload.get("limit") or 20),
@@ -1718,7 +1733,7 @@ class OverstatsCoreService:
         include_fight = _coerce_bool(payload.get("include_fight"), True)
         include_previous_season = _coerce_bool(payload.get("include_previous_season"), True)
         query = DashenMatchQuery(
-            filters={key: str(payload.get(key) or "").strip() for key in ("map", "hero", "search", "mode") if str(payload.get(key) or "").strip()},
+            filters=_dashen_match_filters(payload),
             customer_token=customer_token,
             bnet_id=bnet_id,
             target_count=target_count,
@@ -2827,6 +2842,10 @@ def create_server(config: APIConfig) -> ThreadingHTTPServer:
             if path == "/api/v2/dashen-hero-compare":
                 self._handle_dashen_hero_compare_post()
                 return
+            if path in {"/api/v2/dashen-map-treemap", "/api/v2/dashen-map-treemap/image"}:
+                self._handle_dashen_map_treemap_post(render=path.endswith("/image"))
+                return
+
             if path == "/api/v2/dashen-hero-treemap/image":
                 self._handle_dashen_hero_treemap_image_post()
                 return
@@ -4605,6 +4624,29 @@ def create_server(config: APIConfig) -> ThreadingHTTPServer:
                 return
 
             self._send_binary(HTTPStatus.OK, image_body, "image/png")
+
+        def _handle_dashen_map_treemap_post(self, *, render: bool) -> None:
+            try:
+                payload = self._read_json_body()
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_json", "message": str(exc)})
+                return
+            try:
+                result = async_runner.run(service.handle_dashen_map_treemap(payload, render=render))
+            except ModuleError as exc:
+                self._send_json(HTTPStatus(exc.status_code), {
+                    "ok": False, "error": exc.error, "message": exc.message, "hint": exc.hint, "details": exc.details,
+                })
+                return
+            except Exception:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {
+                    "ok": False, "error": "map_treemap_failed", "message": "地图云图生成失败，请稍后重试。",
+                })
+                return
+            if render:
+                self._send_binary(HTTPStatus.OK, result, "image/png")
+            else:
+                self._send_json(HTTPStatus.OK, result)
 
         def _handle_dashen_hero_treemap_post(self) -> None:
             try:

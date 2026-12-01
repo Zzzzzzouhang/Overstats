@@ -5043,6 +5043,10 @@ async def _render_period_image(
             front_slots.append((left, y, right, y + 54))
         _draw_mercy_front(canvas, front_slots)
     result_image = canvas.convert("RGB")
+    if promo_height:
+        # convert() 会新建图像，必须把"底部已预留"的标记带到返回对象上，
+        # 否则 append_dashen_promo 会再追加一条 promo，底部留下整段空白。
+        mark_promo_reserved(result_image, promo_height)
     _render_step("CONVERT_DONE")
     return result_image
 

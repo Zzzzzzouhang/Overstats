@@ -213,11 +213,12 @@ async def render_report(report, role_id):
     # 底部一次性预留 promo 高度，避免最后 append 再复制整图。
     promo_height = promo_reserve_height(1400, compact=False)
     canvas = await s._make_period_background((1400, cursor + 24 + promo_height), [])
-    if promo_height:
-        mark_promo_reserved(canvas, promo_height)
     # Additional dark tint keeps the extended page and smaller labels legible.
     if C.REPORT_WASH:
         canvas = Image.alpha_composite(canvas.convert("RGBA"), Image.new("RGBA", canvas.size, C.REPORT_WASH))
+    if promo_height:
+        # alpha_composite 会新建图像，标记要打在最终画布上，否则 append 时会再追加一条 promo。
+        mark_promo_reserved(canvas, promo_height)
     draw = s._summary_draw(canvas)
 
     def text(x, y, value, size=20, color=C.INK, width=570, bold=False):

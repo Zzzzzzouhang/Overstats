@@ -40,6 +40,8 @@ try:
         is_rate_stat,
         load_stat_name_map,
         normalize_stat_value,
+        rate_stat_index,
+        rate_stat_skip,
         should_skip_prompt_stat,
         stat_index,
     )
@@ -62,6 +64,8 @@ except ModuleNotFoundError:  # pragma: no cover
         is_rate_stat,
         load_stat_name_map,
         normalize_stat_value,
+        rate_stat_index,
+        rate_stat_skip,
         should_skip_prompt_stat,
         stat_index,
     )
@@ -81,17 +85,29 @@ HERO_DICT = {h["heroGuid"]: {"name": h["name"], "role": h["roleType"]} for h in 
 MAP_DICT = {m["guid"]: m["name"] for m in _QTOOL.get("mapList", [])}
 
 _ATTR_TEXT_TO_GUID: Dict[str, str] = {}
+_ATTR_TEXT_TO_GUIDS: Dict[str, set] = {}
 _ATTR_GUID_TO_TEXT: Dict[str, str] = {}
 _HERO_NAME_TO_GUID: Dict[str, str] = {}
 for _attr in _QTOOL.get("heroAttrList", []):
     _vg, _vt = str(_attr.get("valueGuid", "")), str(_attr.get("valueText", ""))
     if _vg and _vt:
         _ATTR_TEXT_TO_GUID[_vt] = _vg
+        _ATTR_TEXT_TO_GUIDS.setdefault(_vt, set()).add(_vg)
         _ATTR_GUID_TO_TEXT[_vg] = _vt
 for _h in _QTOOL.get("heroList", []):
     _hn, _hg = str(_h.get("name", "")), str(_h.get("heroGuid", ""))
     if _hn and _hg:
         _HERO_NAME_TO_GUID[_hn] = _hg
+
+
+def _guids_of(text: str) -> set:
+    """同名统计的全部 guid。
+
+    query_tool.json 里同一个统计名会挂多个 guid（如 治疗量、直接命中率、
+    主要/辅助攻击模式命中率，按英雄各有一个），只认「最后一条」会让其它英雄
+    的字段在提示词里凭空消失（实测：朱诺 治疗量、查莉娅/伊拉锐 模式命中率全被丢）。
+    """
+    return set(_ATTR_TEXT_TO_GUIDS.get(text) or ())
 
 _ALLOWED_COMMON_TEXTS = {
     "消灭", "阵亡", "单独消灭", "最后一击",
@@ -117,17 +133,23 @@ _ALLOWED_SPECIAL_BY_HERO: Dict[str, set] = {
     '骇灾': set(), '黑影': {'拯救玩家', '治疗量'}, '血律': {'拯救玩家', '治疗量'}, '黑百合': {'开镜暴击率'},
 }
 
-_ALLOWED_COMMON_GUIDS = {_ATTR_TEXT_TO_GUID[t] for t in _ALLOWED_COMMON_TEXTS if t in _ATTR_TEXT_TO_GUID}
+_ALLOWED_COMMON_GUIDS = {g for t in _ALLOWED_COMMON_TEXTS for g in _guids_of(t)}
 _HERO_ATTR_GUIDS: Dict[str, set] = {}
+# 规范 guid（每个统计名只取一条）：仅用于 _infer_hero_guid_from_stat_map 的英雄推断，
+# 若换成全量 guid 会让共用同名统计的多个英雄互相打平、推断失效。
 _HERO_SPECIAL_ATTR_GUIDS: Dict[str, set] = {}
+# 同名全部 guid：用于字段输出与白名单判断，避免多 guid 统计被静默丢弃。
+_HERO_SPECIAL_ALL_GUIDS: Dict[str, set] = {}
 _GENERAL_ATTR_GUIDS = _ALLOWED_COMMON_GUIDS
 for _hero_name, _allowed in _ALLOWED_SPECIAL_BY_HERO.items():
     _hero_guid = _HERO_NAME_TO_GUID.get(_hero_name)
     if not _hero_guid:
         continue
-    _special = {_ATTR_TEXT_TO_GUID[t] for t in _allowed if t in _ATTR_TEXT_TO_GUID}
-    _HERO_SPECIAL_ATTR_GUIDS[_hero_guid] = _special
-    _HERO_ATTR_GUIDS[_hero_guid] = _ALLOWED_COMMON_GUIDS | _special
+    _special_canonical = {_ATTR_TEXT_TO_GUID[t] for t in _allowed if t in _ATTR_TEXT_TO_GUID}
+    _special_all = {g for t in _allowed for g in _guids_of(t)}
+    _HERO_SPECIAL_ATTR_GUIDS[_hero_guid] = _special_canonical
+    _HERO_SPECIAL_ALL_GUIDS[_hero_guid] = _special_all
+    _HERO_ATTR_GUIDS[_hero_guid] = _ALLOWED_COMMON_GUIDS | _special_all
 
 
 # 压缩提示词：英雄片段字段短键映射（中文统计名 → 短键）。
@@ -142,12 +164,16 @@ if "命中率" in _ATTR_TEXT_TO_GUID and "武器命中率" not in _ATTR_TEXT_TO_
     _STAT_TEXT_TO_SHORT.setdefault("武器命中率", "acc")
 
 _STAT_GUID_TO_SHORT: Dict[str, str] = {}
+# 短键 → 该统计名下的全部 guid（有序，按 heroAttrList 出现顺序），输出时取第一个真实存在的
+_STAT_SHORT_TO_GUIDS: Dict[str, List[str]] = {}
 for _txt, _short in _STAT_TEXT_TO_SHORT.items():
-    _g = _ATTR_TEXT_TO_GUID.get(_txt)
-    if _g:
+    for _g in sorted(_guids_of(_txt)):
         _STAT_GUID_TO_SHORT[_g] = _short
+        _STAT_SHORT_TO_GUIDS.setdefault(_short, []).append(_g)
 # 用 guids 反查，避免重复映射
-_STAT_SHORT_TO_GUID = {v: k for k, v in _STAT_GUID_TO_SHORT.items()}
+_STAT_SHORT_TO_GUID = {
+    _short: _guids[0] for _short, _guids in _STAT_SHORT_TO_GUIDS.items() if _guids
+}
 # 阵亡「越低越好」：指数按 100-百分位翻转，保证所有字段统一成「越大越好」
 _REVERSE_SHORTS = {"d"}
 
@@ -816,30 +842,46 @@ def _fmt_hero_line(seg, db) -> str:
             return None
         if not db:
             return f"{label}={_fmt_compact_num(nv)}"
-        idx = stat_index(nv, bands.get(nm), reverse=reverse, log_scale=not is_rate_stat(nm))
+        if is_rate_stat(nm):
+            # 命中率/暴击率/占比：p20=42、p50=70、p95=99 的专用标定，避免小样本脏数据占满高分端
+            band = bands.get(nm)
+            if rate_stat_skip(band):
+                return None
+            idx = rate_stat_index(nv, band)
+        else:
+            idx = stat_index(nv, bands.get(nm), reverse=reverse, log_scale=True)
         return f"{label}={idx if idx is not None else '?'}"
 
     parts = [f"h={hn}", f"t={int(round(ut))}"]
-    for g, short in _STAT_GUID_TO_SHORT.items():
-        if not _stat_allowed_for_hero(g, hg):
-            continue
+    # 同一统计名可能挂多个 guid，按短键只输出一次：优先取该段真实存在的那个 guid
+    for short, guids in _STAT_SHORT_TO_GUIDS.items():
+        g = next((x for x in guids if x in sm), None)
         # 阵亡缺失 = 0 死亡（上游不下发 0 值字段），按指数最高档计；该段完全没数据时不补
-        death_default = 0.0 if (g == _DEATH_GUID and sm) else None
-        if g not in sm and death_default is None:
+        if g is None:
+            if short != "d" or not sm:
+                continue
+            g = guids[0]
+            death_default = 0.0
+        else:
+            death_default = 0.0 if short == "d" else None
+        if not _stat_allowed_for_hero(g, hg):
             continue
         item = _emit(g, short, short in _REVERSE_SHORTS, death_default)
         if item:
             parts.append(item)
 
-    # 该英雄的特殊命中率字段（ALLOWED_SPECIAL_BY_HERO）以中文名原样给出，避免跨英雄歧义
-    for g in _HERO_SPECIAL_ATTR_GUIDS.get(hg, set()):
+    # 该英雄的特殊命中率字段（ALLOWED_SPECIAL_BY_HERO）以中文名原样给出，避免跨英雄歧义。
+    # 同名多 guid（直接命中率、模式命中率等）：按中文名去重，避免同一字段输出两遍。
+    seen_labels: set = set()
+    for g in sorted(_HERO_SPECIAL_ALL_GUIDS.get(hg, ())):
         if g in _STAT_GUID_TO_SHORT or g not in sm:
             continue
         nm = name_map.get(g, "")
-        if not nm:
+        if not nm or nm in seen_labels:
             continue
         item = _emit(g, nm, False)
         if item:
+            seen_labels.add(nm)
             parts.append(item)
     return "  " + " ".join(parts)
 

@@ -153,6 +153,10 @@ def _compute_reference_bands(db: IDPoolDB, hero_guid: str) -> Dict[str, Dict[str
             if vals:
                 merged[key] = sum(vals) / len(vals)
         if merged:
+            # 命中率类的 p98 混着「只开一两枪全中」的脏样本（安娜开镜 p95=0.73 而 p98=0.80、
+            # 麻醉镖命中率 p98 直接顶到 1.0），把这条锚点丢掉，让 p95 成为真正的顶锚点。
+            if is_rate_stat(name):
+                merged.pop("p98", None)
             merged["count"] = float(max((counts.get(name, 0) for _a, counts in sources), default=0))
             bands[name] = merged
     return bands
@@ -230,6 +234,29 @@ def _ratio_percentile(value: float, bands: Optional[Dict[str, float]], log_scale
     return 50.0 + 50.0 * math.tanh(compress * math.log(value / ref))
 
 
+def _raw_percentile(
+    value,
+    bands: Optional[Dict[str, float]],
+    log_scale: bool,
+) -> Optional[float]:
+    """单场数值 → 估计百分位 0-100（分位锚点插值，样本不足时走中位数比值兜底）。"""
+    if value is None:
+        return None
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    val = max(val, 0.0)
+
+    if bands and float(bands.get("count") or 0) >= _MIN_REF_SAMPLES:
+        pct = _interp_percentile(val, bands, log_scale)
+        if pct is not None:
+            return pct
+    return _ratio_percentile(val, bands, log_scale)
+
+
 def stat_index(
     value,
     bands: Optional[Dict[str, float]],
@@ -244,26 +271,66 @@ def stat_index(
     reverse=True 用于阵亡等「越低越好」的项，返回 100-百分位，使所有指数统一成越大越好。
     无法换算（无参考）返回 None，由调用方决定如何标注。
     """
-    if value is None:
-        return None
-    try:
-        val = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(val):
-        return None
-    val = max(val, 0.0)
-
-    pct = None
-    if bands and float(bands.get("count") or 0) >= _MIN_REF_SAMPLES:
-        pct = _interp_percentile(val, bands, log_scale)
-    if pct is None:
-        pct = _ratio_percentile(val, bands, log_scale)
+    pct = _raw_percentile(value, bands, log_scale)
     if pct is None:
         return None
     if reverse:
         pct = 100.0 - pct
     return max(0, min(100, int(round(pct))))
+
+
+# ── 命中率类专用标定 ──
+#
+# 命中率/暴击率/占比这类比率**极难提升**，而且高分端混着「只开了很少枪」的脏样本
+# （2 枪全中就是 100% 开镜命中率），所以百分位口径会把中位数（安娜开镜 0.586）压成
+# 50 分、把 0.7 判成 90 出头却仍和刷子同档，模型据此评分明显偏低。
+# 这里对比率类单独重标定：百分位 → 分数走下面这条折线
+#   p2 → 10、p20 → 42、p50 → 70（优秀）、p95 → 99（顶尖），p95 以上封顶 99。
+# 低端之所以不再压到 0，是因为实测安娜开镜 0.50 只是 p22（约"后四分之一"），
+# 给 29 分过苛；按 p20→42 折算，0.50 落在 44 分左右，中位以下才真正拉开差距。
+_RATE_SCORE_ANCHORS = ((2.0, 10.0), (20.0, 42.0), (50.0, 70.0), (95.0, 99.0))
+_RATE_SCORE_MAX = 99
+# 该统计在人群中几乎没有差异（p50 就是 100%，或 p50~p95 几乎不动）→ 指数没有区分度，
+# 输出只会给满屏 99，不如直接不写这个字段。
+_RATE_SATURATED = 0.999
+_MIN_RATE_SPREAD = 0.02
+
+
+def rate_stat_skip(bands: Optional[Dict[str, float]]) -> bool:
+    """该比率统计是否「无区分度」（全人群都是 100%，或分布几乎不随表现变化）。"""
+    if not bands:
+        return False
+    p50 = bands.get("p50")
+    if p50 is None:
+        return False
+    if float(p50) >= _RATE_SATURATED:
+        return True
+    p95 = bands.get("p95")
+    return p95 is not None and float(p95) - float(p50) < _MIN_RATE_SPREAD
+
+
+def _rescore_rate(pct: float) -> float:
+    pts = _RATE_SCORE_ANCHORS
+    if pct <= pts[0][0]:
+        return pts[0][1]
+    if pct >= pts[-1][0]:
+        return pts[-1][1]
+    for (p0, s0), (p1, s1) in zip(pts, pts[1:]):
+        if pct <= p1:
+            return s0 + (pct - p0) / (p1 - p0) * (s1 - s0)
+    return pts[-1][1]
+
+
+def rate_stat_index(value, bands: Optional[Dict[str, float]]) -> Optional[int]:
+    """命中率/暴击率/占比专用指数：p50=70、p95=99、p95 以上封顶 99、p2 以下为 0。
+
+    与 stat_index 的唯一区别是最后一步「百分位 → 分数」的标定曲线，
+    用来抵消比率类指标天花板低 + 小样本脏数据导致的高分端失真。
+    """
+    pct = _raw_percentile(value, bands, log_scale=False)
+    if pct is None:
+        return None
+    return max(0, min(_RATE_SCORE_MAX, int(round(_rescore_rate(pct)))))
 
 
 # ── 兼容旧接口（只取中位数）──
